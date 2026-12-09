@@ -1062,6 +1062,19 @@ class NE300(NEPH):
         self._ne300_initialized = True
 
     def append_record(self) -> None:
+        """Prioritize live acquisition, then service one historical request."""
+        self._append_live_record()
+        if not self._ne300_initialized or not self.state.enabled:
+            return
+        try:
+            from pydaq.utils.ne300_downloader import service_pending
+
+            service_pending(self)
+        except Exception as exc:
+            # Historical-download failures must not mark live acquisition bad.
+            self.logger.warning("[%s] historical download service: %s", self.name, exc)
+
+    def _append_live_record(self) -> None:
         """Retrieve and append every newly logged NE-300 record."""
         with self._state_lock:
             if not self.state.enabled:
