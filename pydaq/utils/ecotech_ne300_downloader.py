@@ -2,6 +2,8 @@
 
 The CLI never connects to the instrument. The NE300 worker handles a bounded
 CMD7 transaction after live acquisition. Install the accompanying driver hook.
+
+python -m pydaq.utils.ecotech_ne300_downloader -c pydaq/configs/mkn.yml --from 2026-07-01 --to 2026-07-03 --outbox
 """
 from __future__ import annotations
 
