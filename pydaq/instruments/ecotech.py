@@ -1067,7 +1067,7 @@ class NE300(NEPH):
         if not self._ne300_initialized or not self.state.enabled:
             return
         try:
-            from pydaq.utils.ne300_downloader import service_pending
+            from pydaq.utils.ecotech_ne300_downloader import service_pending
 
             service_pending(self)
         except Exception as exc:

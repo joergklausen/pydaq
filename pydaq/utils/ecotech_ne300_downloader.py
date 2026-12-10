@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -16,6 +17,7 @@ import math
 import os
 import re
 import shutil
+import socket
 from pathlib import Path
 import struct
 import tempfile
@@ -101,12 +103,61 @@ def decode_packet(body, parameters, decode_time):
     return parameters, rows
 
 
-def query_window(driver, start, end, *, max_packets=MAX_PACKETS, budget=BUDGET_SECONDS):
-    """One bounded read-only transaction, on the acquisition worker thread.
+@contextmanager
+def historical_session(driver):
+    """Keep one TCP connection open for the entire bounded CMD7 transaction.
 
-    Return None if the range must be split. Never return an incomplete range
-    as complete. No command-5, reset, erase or instrument config changes.
+    Read by frame length, not EOT byte, and remove only leading Telnet
+    negotiation bytes. A new session is created for each independent window.
+    This is called exclusively on the existing acquisition worker.
     """
+    negotiation = b'\xff\xfb\x01\xff\xfe\x01\xff\xfb\x03'
+    timeout = float(driver.tcp_timeout)
+    maximum = int(driver.tcp_read_max_bytes)
+    with socket.create_connection((driver.tcp_host, driver.tcp_port), timeout=timeout) as conn:
+        buffered = bytearray()
+
+        def exchange(request: bytes, *, end_marker: bytes = b'\x04') -> bytes:
+            del end_marker
+            deadline = time.monotonic() + timeout
+            conn.settimeout(timeout)
+            conn.sendall(request)
+            while True:
+                if buffered.startswith(negotiation):
+                    del buffered[:len(negotiation)]
+                # Negotiation may itself be split across TCP reads.
+                if buffered and buffered[0] != 2:
+                    if not negotiation.startswith(buffered):
+                        raise ValueError('Unexpected CMD7 stream prefix')
+                elif len(buffered) >= 6:
+                    length = 8 + int.from_bytes(buffered[4:6], 'big')
+                    if length > maximum:
+                        raise ValueError(f'CMD7 frame exceeds read_max_bytes={maximum}')
+                    if len(buffered) >= length:
+                        frame = bytes(buffered[:length])
+                        del buffered[:length]
+                        return frame
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('CMD7 response deadline exceeded')
+                conn.settimeout(remaining)
+                chunk = conn.recv(4096)
+                if not chunk:
+                    raise ConnectionError('NE300 closed the TCP session before a complete CMD7 reply')
+                buffered.extend(chunk)
+        yield exchange
+
+
+def query_window(driver, start, end, *, max_packets=MAX_PACKETS, budget=BUDGET_SECONDS):
+    """Read one bounded window on one TCP session; None means split.
+
+    A protocol error is never interpreted as an empty archive or completion.
+    """
+    with historical_session(driver) as exchange:
+        return _query_packets(driver, exchange, start, end, max_packets=max_packets, budget=budget)
+
+
+def _query_packets(driver, exchange, start, end, *, max_packets, budget):
     payload = driver._acoem_datetime_to_timestamp(start) + driver._acoem_datetime_to_timestamp(end)
     parameters = None
     rows = []
@@ -114,22 +165,29 @@ def query_window(driver, start, end, *, max_packets=MAX_PACKETS, budget=BUDGET_S
     for index in range(max_packets):
         if index and time.monotonic() >= deadline:
             return None
+        phase = 'initial request' if index == 0 else f'continuation {index}'
+        context = f'{phase}; range [{start.isoformat()}, {end.isoformat()}); {len(rows)} records received'
         request = driver._acoem_construct_message(command=7, payload=payload)
-        frame = driver._tcp_request(request, end_marker=b'\x04')
-        if len(frame) < 8 or frame[1] != driver.serial_id:
-            raise ValueError('unexpected CMD7 response serial ID or frame length')
-        command, body = driver._acoem_response_body(frame, expected_command=7)
+        try:
+            frame = exchange(request, end_marker=b'\x04')
+            if len(frame) < 8 or frame[1] != driver.serial_id:
+                raise ValueError('unexpected CMD7 response serial ID or frame length')
+            command, body = driver._acoem_response_body(frame, expected_command=7)
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f'CMD7 {context}: {exc}') from exc
         if command != 7:
-            raise RuntimeError(f'CMD7 instrument error: {body.hex()}')
+            code = int.from_bytes(body, 'big') if len(body) == 2 else None
+            description = {0: 'checksum failed', 1: 'invalid command', 2: 'INVALID_PARAMETER',
+                           3: 'invalid message length', 8: 'media not connected',
+                           9: 'media busy'}.get(code, 'unknown error')
+            raise RuntimeError(f'CMD7 instrument error: {body.hex()} ({description}); {context}')
         if not body:
-            # Existing acquisition treats end timestamps as exclusive. Keep
-            # duplicates inside a window (e.g. calibration and ambient records).
             return [r for r in rows if start <= utc(r['row']['dtm']) < end]
         parameters, decoded = decode_packet(body, parameters, driver._acoem_timestamp_to_datetime)
         rows.extend(decoded)
-        payload = b'\x00\x00\x00\x00'  # next packet, not a new time range
-    # The next initial CMD7 request (including normal DAQ) supersedes the
-    # incomplete transaction per Appendix A.3.8. No cancel ACK is expected.
+        payload = b'\x00\x00\x00\x00'
+    # A later initial command supersedes the incomplete transaction. Do not
+    # retain a partial window or send a separate cancel command.
     return None
 
 
@@ -334,7 +392,7 @@ def stage_hourly_files(directory: Path, settings: OutboxSettings) -> Iterator[st
 
 
 def main(argv=None):
-    from pydaq.utils.ne300_zero_span_control import load_endpoint
+    from pydaq.utils.ecotech_ne300_zero_span_control import load_endpoint
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('-c', '--config', type=Path, required=True)
     parser.add_argument('--instrument', default='ne300')
@@ -421,6 +479,12 @@ def main(argv=None):
         elif isinstance(exc, KeyboardInterrupt):
             LOG.warning('Interrupted; completed windows remain in output folder')
         else:
+            if folder is not None and manifest:
+                manifest['error'] = str(exc)
+                try:
+                    atomic_json(folder / 'manifest.json', manifest)
+                except OSError as manifest_error:
+                    LOG.error('Cannot update recovery manifest: %s', manifest_error)
             LOG.error('Download incomplete: %s', exc)
         return 130 if isinstance(exc, KeyboardInterrupt) else 1
 

@@ -6,11 +6,12 @@ from pathlib import Path
 import struct
 import sys
 from types import ModuleType, SimpleNamespace
+from unittest.mock import MagicMock
 import zipfile
 import yaml
 import pytest
 
-from pydaq.utils import ne300_downloader as dl
+from pydaq.utils import ecotech_ne300_downloader as dl
 
 START = datetime(2024, 7, 1, tzinfo=timezone.utc)
 END = START + timedelta(minutes=10)
@@ -37,6 +38,8 @@ class FakeDriver:
         self.state = SimpleNamespace(enabled=False)
         self.tcp_host: str = "test"
         self.tcp_port: int = 1
+        self.tcp_timeout: float = 5.0
+        self.tcp_read_max_bytes: int = 65536
     def _acoem_datetime_to_timestamp(self, value):
         return int((value-START).total_seconds()).to_bytes(4,'big')
     def _acoem_construct_message(self, *, command, payload):
@@ -52,9 +55,13 @@ class FakeDriver:
         return START+timedelta(seconds=value)
 
 
+def fake_query(d, start, end, *, max_packets=dl.MAX_PACKETS, budget=dl.BUDGET_SECONDS):
+    return dl._query_packets(d, d._tcp_request, start, end, max_packets=max_packets, budget=budget)
+
+
 def test_paginated_header_is_retained_and_duplicates_preserved():
     d=FakeDriver([(7,header(4035,4036,2450000)+data(99,3,1.25)),(7,data(88,5,2.5,operation=3)),(7,b'')])
-    rows=dl.query_window(d,START,END)
+    rows=fake_query(d,START,END)
     assert rows is not None, "Expected a complete CMD7 response"
     assert len(rows)==2
     assert rows[0]['row']['4035']==0
@@ -70,21 +77,21 @@ def test_paginated_header_is_retained_and_duplicates_preserved():
 
 def test_header_changes_and_end_exclusive():
     d=FakeDriver([(7,header(5001)+data(1)),(7,header(5002)+data(2,stamp=599)+data(3,stamp=600)),(7,b'')])
-    rows=dl.query_window(d,START,END)
+    rows=fake_query(d,START,END)
     assert rows is not None, "Expected a complete CMD7 response"
     assert len(rows)==2
     assert '5001' in rows[0]['row'] and '5002' in rows[1]['row']
 
 
 def test_empty_and_error_are_distinct():
-    assert dl.query_window(FakeDriver([(7,b'')]),START,END)==[]
+    assert fake_query(FakeDriver([(7,b'')]),START,END)==[]
     with pytest.raises(RuntimeError,match='instrument error'):
-        dl.query_window(FakeDriver([(0,b'\x00\x01')]),START,END)
+        fake_query(FakeDriver([(0,b'\x00\x01')]),START,END)
 
 
 def test_partial_packet_sequence_is_never_reported_complete():
     d=FakeDriver([(7,header(5001)+data(1))])
-    assert dl.query_window(d,START,END,max_packets=1) is None
+    assert fake_query(d,START,END,max_packets=1) is None
 
 
 def test_truncated_record_fails():
@@ -109,7 +116,7 @@ def test_irreducible_range_fails():
 
 def test_save_schema_and_raw(tmp_path):
     d=FakeDriver([(7,header(5001)+data(float('nan'))),(7,header(5002)+data(2)),(7,b'')])
-    rows=dl.query_window(d,START,END)
+    rows=fake_query(d,START,END)
     assert rows is not None, "Expected a complete CMD7 response"
     dl.save_rows(tmp_path,rows)
     assert len(list(tmp_path.glob('*.csv')))==2
@@ -120,6 +127,7 @@ def test_save_schema_and_raw(tmp_path):
 
 def test_worker_mailbox(monkeypatch,tmp_path):
     monkeypatch.setattr(dl,'mailbox',lambda *args:tmp_path)
+    monkeypatch.setattr(dl,'query_window',fake_query)
     d=FakeDriver([(7,b'')])
     d._ne300_initialized=True
     d.state=SimpleNamespace(enabled=True)
@@ -314,3 +322,59 @@ def test_cli_plain_export_unchanged(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert 'outbox' not in dl.read_json(folder / 'manifest.json')
     assert not (folder / 'hourly').exists()
     assert not dl.outbox_settings(config, 'ne300').directory.exists()
+
+
+def wire_frame(command: int, body: bytes) -> bytes:
+    return bytes([2, 0, command, 3]) + len(body).to_bytes(2, 'big') + body + b'\x00\x04'
+
+
+def mock_connection(monkeypatch: pytest.MonkeyPatch, chunks: list[bytes]):
+    conn = MagicMock()
+    conn.__enter__.return_value = conn
+    conn.recv.side_effect = chunks
+    connect = MagicMock(return_value=conn)
+    monkeypatch.setattr(dl.socket, 'create_connection', connect)
+    return conn, connect
+
+
+def test_all_packets_share_one_tcp_session(monkeypatch: pytest.MonkeyPatch):
+    negotiation = b'\xff\xfb\x01\xff\xfe\x01\xff\xfb\x03'
+    first = wire_frame(7, header(5001) + data(1))
+    next_frame = wire_frame(7, data(2, stamp=2))
+    last = wire_frame(7, b'')
+    # Split negotiation, header and body over multiple TCP recv calls.
+    conn, connect = mock_connection(monkeypatch, [negotiation[:3], negotiation[3:] + first[:3],
+                                                   first[3:10], first[10:], next_frame, last])
+    rows = dl.query_window(FakeDriver([]), START, END)
+    assert rows is not None
+    assert len(rows) == 2
+    connect.assert_called_once_with(('test', 1), timeout=5.0)
+    assert [c.args[0] for c in conn.sendall.call_args_list] == [bytes(4) + (600).to_bytes(4, 'big'), bytes(4), bytes(4)]
+    conn.__exit__.assert_called_once()
+
+
+@pytest.mark.parametrize('initial', [True, False])
+def test_invalid_parameter_reports_phase_and_does_not_return_partial_data(monkeypatch: pytest.MonkeyPatch, initial: bool):
+    error = wire_frame(0, b'\x00\x02')
+    chunks = [error] if initial else [wire_frame(7, header(5001) + data(1)), error]
+    conn, connect = mock_connection(monkeypatch, chunks)
+    phase = 'initial request' if initial else 'continuation 1'
+    records = 0 if initial else 1
+    with pytest.raises(RuntimeError, match=f'0002.*INVALID_PARAMETER.*{phase}.*{records} records received'):
+        dl.query_window(FakeDriver([]), START, END)
+    connect.assert_called_once()
+    conn.__exit__.assert_called_once()
+
+
+def test_peer_close_is_not_success(monkeypatch: pytest.MonkeyPatch):
+    conn, _ = mock_connection(monkeypatch, [wire_frame(7, header(5001) + data(1)), b''])
+    with pytest.raises(RuntimeError, match='continuation 1.*closed the TCP session'):
+        dl.query_window(FakeDriver([]), START, END)
+    conn.__exit__.assert_called_once()
+
+
+def test_packet_limit_closes_session_without_accepting_partial_data(monkeypatch: pytest.MonkeyPatch):
+    conn, _ = mock_connection(monkeypatch, [wire_frame(7, header(5001) + data(1))])
+    assert dl.query_window(FakeDriver([]), START, END, max_packets=1) is None
+    assert conn.sendall.call_count == 1
+    conn.__exit__.assert_called_once()
