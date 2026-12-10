@@ -383,16 +383,14 @@ class AVO(Instrument):
             # Parse timestamps before constructing the Polars frame. Newer
             # Polars versions reject expression-based parsing of ISO strings
             # that contain a timezone unless a format/timezone is specified.
-            # Using Python's datetime parser here keeps the driver stable across
-            # Polars versions and normalizes all timestamps to naive UTC, which
-            # matches the rest of pydaq's file conventions.
-            row["dtm"] = self._parse_timestamp_to_utc_naive(row["ts"])
+            # Keep timezone-aware UTC throughout the AVO acquisition pipeline.
+            row["dtm"] = self._parse_timestamp_to_utc(row["ts"])
             rows.append(row)
 
         if not rows:
             return pl.DataFrame()
 
-        frame = pl.DataFrame(rows)
+        frame = pl.DataFrame(rows, schema_overrides={"dtm": pl.Datetime("us", "UTC")})
         casts = []
         for column, dtype in frame.schema.items():
             if column in {"ts", "dtm"}:
@@ -405,13 +403,11 @@ class AVO(Instrument):
         return frame
 
     @staticmethod
-    def _parse_timestamp_to_utc_naive(value: Any) -> datetime:
-        """Parse an AVO timestamp and return a naive UTC datetime.
+    def _parse_timestamp_to_utc(value: Any) -> datetime:
+        """Parse AVO timestamps as aware UTC, including legacy naive UTC input.
 
-        AVO API timestamps are usually ISO-8601 strings such as
-        ``2026-05-11T00:00:00Z``. The returned value deliberately has no
-        ``tzinfo`` because pydaq stores UTC timestamps as timezone-naive values
-        in local files.
+        Retain the driver's existing whole-second convention for dtm.
+        The original ts field is preserved unchanged.
         """
         if isinstance(value, datetime):
             dtm = value
@@ -430,16 +426,31 @@ class AVO(Instrument):
 
         if dtm.tzinfo is None:
             dtm = dtm.replace(tzinfo=timezone.utc)
-        return dtm.astimezone(timezone.utc).replace(tzinfo=None, microsecond=0)
+        return dtm.astimezone(timezone.utc).replace(microsecond=0)
+
+    @staticmethod
+    def _normalize_dtm(frame):
+        """Attach UTC to legacy naive data; convert aware data without shifting instants."""
+        if pl is None:  # pragma: no cover
+            raise RuntimeError("polars is required for the AVO driver.")
+        dtype = frame.schema.get("dtm")
+        if not isinstance(dtype, pl.Datetime):
+            raise TypeError(f"Unexpected AVO dtm dtype: {dtype}")
+        expr = pl.col("dtm")
+        if dtype.time_zone is None:
+            expr = expr.dt.replace_time_zone("UTC")
+        else:
+            expr = expr.dt.convert_time_zone("UTC")
+        return frame.with_columns(expr.cast(pl.Datetime("us", "UTC")))
 
     def _merge_existing(self, *, target: Path, incoming):
         if pl is None:  # pragma: no cover
             raise RuntimeError("polars is required for the AVO driver.")
 
-        frame = incoming
+        frame = self._normalize_dtm(incoming)
         if self.append_existing and target.exists():
-            existing = pl.read_parquet(target)
-            frame = pl.concat([existing, incoming], how="diagonal")
+            existing = self._normalize_dtm(pl.read_parquet(target))
+            frame = pl.concat([existing, frame], how="diagonal")
 
         if self.remove_duplicates:
             subset = ["ts"] if "ts" in frame.columns else None

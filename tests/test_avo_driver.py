@@ -10,7 +10,7 @@ configuration.
 """
 
 import logging
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Mapping
@@ -39,9 +39,35 @@ def test_flatten_data_flattens_nested_airvisual_values() -> None:
     }
 
 
-def test_parse_timestamp_to_utc_naive_accepts_z_suffix() -> None:
-    assert AVO._parse_timestamp_to_utc_naive("2026-05-11T00:00:00Z") == datetime(2026, 5, 11, 0, 0, 0)
-    assert AVO._parse_timestamp_to_utc_naive("2026-05-11T02:00:00+02:00") == datetime(2026, 5, 11, 0, 0, 0)
+def test_parse_timestamp_to_utc_accepts_z_suffix_and_offsets() -> None:
+    expected = datetime(2026, 5, 11, 0, 0, 0, tzinfo=timezone.utc)
+    assert AVO._parse_timestamp_to_utc("2026-05-11T00:00:00Z") == expected
+    assert AVO._parse_timestamp_to_utc("2026-05-11T02:00:00+02:00") == expected
+    assert AVO._parse_timestamp_to_utc("2026-05-11T00:00:00") == expected
+
+
+def test_merge_legacy_naive_parquet(tmp_path: Path) -> None:
+    driver = AVO(
+        name="avo", data_dir=tmp_path / "data", outbox_dir=tmp_path / "outbox",
+        logger=logging.getLogger("test"), parameters={},
+    )
+    target = tmp_path / "legacy.parquet"
+    old = driver._entries_to_frame([{"ts": "2026-05-11T00:00:00Z", "co2": 410}])
+    old.with_columns(pl.col("dtm").dt.replace_time_zone(None)).write_parquet(target)
+    incoming = driver._entries_to_frame([
+        {"ts": "2026-05-11T00:00:00Z", "co2": 410},
+        {"ts": "2026-05-11T02:01:00+02:00", "co2": 411},
+    ])
+    merged = driver._merge_existing(target=target, incoming=incoming)
+    assert merged.schema["dtm"] == pl.Datetime("us", "UTC")
+    assert merged.height == 2
+    assert merged["dtm"].to_list() == [
+        datetime(2026, 5, 11, 0, 0, tzinfo=timezone.utc),
+        datetime(2026, 5, 11, 0, 1, tzinfo=timezone.utc),
+    ]
+    assert merged["ts"].to_list() == ["2026-05-11T00:00:00Z", "2026-05-11T02:01:00+02:00"]
+    merged.write_parquet(target)
+    assert driver._merge_existing(target=target, incoming=incoming).equals(merged)
 
 
 def test_normalize_sources_accepts_multiple_url_forms(tmp_path: Path) -> None:
@@ -146,5 +172,7 @@ def test_download_cycle_writes_and_stages_parquet(tmp_path: Path, monkeypatch: p
 
     frame = pl.read_parquet(data_files[0])
     assert frame.height == 1
-    assert "dtm" in frame.columns
+    assert frame.schema["dtm"] == pl.Datetime("us", "UTC")
     assert "pm25_conc" in frame.columns
+    for path in data_files + staged_files:
+        assert pl.read_parquet_schema(path)["dtm"] == pl.Datetime("us", "UTC")
